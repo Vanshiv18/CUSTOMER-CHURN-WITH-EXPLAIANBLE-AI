@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import matplotlib.pyplot as plt
 import joblib
+import numpy as np
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import (
     accuracy_score,
@@ -45,25 +46,43 @@ with st.sidebar:
 # ---------------------------------------------------------------------------
 # LOAD MODEL & ENCODERS
 # ---------------------------------------------------------------------------
-model = joblib.load("model.pkl")
-encoders = joblib.load("encoders.pkl")
+try:
+    model = joblib.load("model.pkl")
+    encoders = joblib.load("encoders.pkl")
+except Exception as e:
+    st.error(
+        "❌ Failed to load model.pkl / encoders.pkl.\n\n"
+        "This usually means a **scikit-learn version mismatch**.\n\n"
+        "**Fix:**\n"
+        "1. Run `python train_model.py` to retrain the model on your current sklearn version.\n"
+        "2. Or pin scikit-learn in requirements.txt to the version used when the model was trained.\n\n"
+        f"Error details: {type(e).__name__}: {e}"
+    )
+    st.stop()
+
+# Expected feature order from training (fallback if model has no feature_names_in_)
+FEATURE_ORDER = [
+    "gender", "SeniorCitizen", "Partner", "Dependents", "tenure",
+    "PhoneService", "MultipleLines", "InternetService", "OnlineSecurity",
+    "OnlineBackup", "DeviceProtection", "TechSupport", "StreamingTV",
+    "StreamingMovies", "Contract", "PaperlessBilling", "PaymentMethod",
+    "MonthlyCharges", "TotalCharges",
+]
 
 # ---------------------------------------------------------------------------
-# MODEL PERFORMANCE — accuracy, precision, recall, F1, confusion matrix
+# MODEL PERFORMANCE
 # ---------------------------------------------------------------------------
-# Recomputed on the same 80:20 split (random_state=42) used in train_model.py,
-# so these numbers match the training script's console output exactly.
 DATA_PATH = "dataset/WA_Fn-UseC_-Telco-Customer-Churn.csv"
 
 
 @st.cache_data
-def get_test_performance():
+def get_test_performance(_model, _encoders):
     df = pd.read_csv(DATA_PATH)
     df = df.drop("customerID", axis=1)
     df["TotalCharges"] = pd.to_numeric(df["TotalCharges"], errors="coerce")
     df["TotalCharges"] = df["TotalCharges"].fillna(df["TotalCharges"].median())
 
-    for col, le in encoders.items():
+    for col, le in _encoders.items():
         if col in df.columns:
             df[col] = le.transform(df[col].astype(str))
 
@@ -71,21 +90,20 @@ def get_test_performance():
     y = df["Churn"]
     _, X_test, _, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
 
-    y_pred = model.predict(X_test)
+    y_pred = _model.predict(X_test)
 
-    metrics = {
+    return {
         "accuracy": accuracy_score(y_test, y_pred),
         "precision": precision_score(y_test, y_pred, average="weighted"),
         "recall": recall_score(y_test, y_pred, average="weighted"),
         "f1": f1_score(y_test, y_pred, average="weighted"),
         "cm": confusion_matrix(y_test, y_pred),
     }
-    return metrics
 
 
 with st.expander("Model Performance & Confusion Matrix (Test Set)"):
     try:
-        perf = get_test_performance()
+        perf = get_test_performance(model, encoders)
 
         col1, col2, col3, col4 = st.columns(4)
         col1.metric("Accuracy", f"{perf['accuracy']:.2%}")
@@ -107,9 +125,12 @@ with st.expander("Model Performance & Confusion Matrix (Test Set)"):
             for j in range(2):
                 ax.text(j, i, str(cm[i, j]), ha="center", va="center", fontsize=12)
         st.pyplot(fig)
+        plt.close(fig)
 
     except FileNotFoundError:
         st.info(f"Dataset not found at '{DATA_PATH}'. Update DATA_PATH to see performance metrics.")
+    except Exception as e:
+        st.warning(f"Could not compute performance metrics: {e}")
 
 # ---------------------------------------------------------------------------
 # INPUT FORM
@@ -134,8 +155,8 @@ with col1:
     online_backup = st.selectbox("Online Backup", ["No", "Yes", "No internet service"])
 with col2:
     device_protection = st.selectbox("Device Protection", ["No", "Yes", "No internet service"])
-    tech_support = st.selectbox("Tech Support", ["Yes", "No", "No internet service"])
-    streaming_tv = st.selectbox("Streaming TV", ["Yes", "No", "No internet service"])
+    tech_support = st.selectbox("Tech Support", ["No", "Yes", "No internet service"])
+    streaming_tv = st.selectbox("Streaming TV", ["No", "Yes", "No internet service"])
     streaming_movies = st.selectbox("Streaming Movies", ["No", "Yes", "No internet service"])
 
 st.subheader("Billing & Contract Information")
@@ -154,7 +175,7 @@ with col2:
 # ---------------------------------------------------------------------------
 # PREDICT
 # ---------------------------------------------------------------------------
-if st.button("Predict"):
+if st.button("Predict", type="primary"):
 
     input_dict = {
         "gender": gender,
@@ -180,9 +201,22 @@ if st.button("Predict"):
 
     input_df = pd.DataFrame([input_dict])
 
-    for col, le in encoders.items():
-        if col in input_df.columns:
-            input_df[col] = le.transform(input_df[col].astype(str))
+    # Force correct column order (important!)
+    if hasattr(model, "feature_names_in_"):
+        input_df = input_df[list(model.feature_names_in_)]
+    else:
+        input_df = input_df[FEATURE_ORDER]
+
+    # Encode categorical columns
+    try:
+        for col, le in encoders.items():
+            if col in input_df.columns:
+                input_df[col] = le.transform(input_df[col].astype(str))
+    except ValueError as e:
+        st.error(
+            f"Encoding error — one of the selected values was not seen during training.\n\n{e}"
+        )
+        st.stop()
 
     with st.spinner("Predicting..."):
         prediction = model.predict(input_df)[0]
@@ -190,41 +224,53 @@ if st.button("Predict"):
 
     st.subheader("Result")
     if prediction == 1:
-        st.error(f"This customer is likely to CHURN. (Probability: {probability:.2%})")
+        st.error(f"This customer is likely to **CHURN**. (Probability: {probability:.2%})")
     else:
-        st.success(f"This customer is likely to STAY. (Churn probability: {probability:.2%})")
+        st.success(f"This customer is likely to **STAY**. (Churn probability: {probability:.2%})")
 
     st.metric("Churn Probability", f"{probability:.1%}")
     st.progress(float(probability))
 
-    with st.expander("Why this prediction? (SHAP for this customer)"):
-        import shap
+    # ---- SHAP explanation ----
+    with st.expander("Why this prediction? (SHAP for this customer)", expanded=True):
+        try:
+            import shap
 
-        explainer = shap.TreeExplainer(model)
-        shap_values = explainer.shap_values(input_df)
-        expected_value = explainer.expected_value
+            explainer = shap.TreeExplainer(model)
+            shap_values = explainer.shap_values(input_df)
+            expected_value = explainer.expected_value
 
-        if isinstance(shap_values, list):
-            values_for_churn = shap_values[1][0]
-        elif hasattr(shap_values, "ndim") and shap_values.ndim == 3:
-            values_for_churn = shap_values[0, :, 1]
-        else:
-            values_for_churn = shap_values[0]
+            # Handle different SHAP output shapes across versions
+            if isinstance(shap_values, list):
+                # older SHAP: list of arrays [class0, class1]
+                values_for_churn = np.array(shap_values[1][0])
+            elif hasattr(shap_values, "ndim") and shap_values.ndim == 3:
+                # newer SHAP: (n_samples, n_features, n_classes)
+                values_for_churn = np.array(shap_values[0, :, 1])
+            else:
+                values_for_churn = np.array(shap_values[0])
 
-        if hasattr(expected_value, "__len__"):
-            base_value = expected_value[1] if len(expected_value) > 1 else expected_value[0]
-        else:
-            base_value = expected_value
+            if hasattr(expected_value, "__len__") and not isinstance(expected_value, (str, bytes)):
+                base_value = expected_value[1] if len(expected_value) > 1 else expected_value[0]
+            else:
+                base_value = float(expected_value)
 
-        fig, ax = plt.subplots(figsize=(8, 6))
-        shap.plots._waterfall.waterfall_legacy(
-            base_value,
-            values_for_churn,
-            feature_names=input_df.columns.tolist(),
-            show=False
-        )
-        st.pyplot(fig)
-        st.caption("Red = pushes toward churn, Blue = pushes toward staying")
+            fig, ax = plt.subplots(figsize=(9, 6))
+            shap.plots._waterfall.waterfall_legacy(
+                base_value,
+                values_for_churn,
+                feature_names=input_df.columns.tolist(),
+                show=False,
+            )
+            st.pyplot(fig)
+            plt.close(fig)
+            st.caption("Red = pushes toward churn · Blue = pushes toward staying")
+
+        except Exception as e:
+            st.warning(f"Could not generate SHAP explanation: {type(e).__name__}: {e}")
 
     with st.expander("Overall feature importance (from training data)"):
-        st.image("shap_summary.png", caption="SHAP Summary Plot (training data)")
+        try:
+            st.image("shap_summary.png", caption="SHAP Summary Plot (training data)")
+        except Exception:
+            st.info("shap_summary.png not found. Run `python train_model.py` to generate it.")
